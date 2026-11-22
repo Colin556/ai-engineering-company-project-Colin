@@ -73,6 +73,23 @@ export interface TelemetryReport {
   };
 }
 
+export interface WeeklyLocationPerformance {
+  week_start: string;
+  locations: {
+    location_id: string;
+    country: string;
+    total_purchase_cost: number;
+    total_waste_cost: number;
+    waste_ratio: number;
+    stockout_events_count: number;
+    price_alert_events_count: number;
+    currency: string;
+  }[];
+  computed_at: string | null;
+  last_run_status: string | null;
+  data_quality: string | null;
+}
+
 export const SUPPLIER_COUNTRIES = ["CO", "US"] as const;
 export const SUPPLIER_CATEGORIES = [
   "meat",

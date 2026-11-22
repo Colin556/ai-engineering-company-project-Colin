@@ -28,6 +28,9 @@ export default function ProtectedLayout({ children }: LayoutProps<"/">) {
           <Link href="/telemetry" className={NAV_LINK}>
             Telemetry
           </Link>
+          <Link href="/reporting" className={NAV_LINK}>
+            Weekly report
+          </Link>
           <div className="ml-auto flex items-center gap-4">
             <Link href="/account/profile" className={NAV_LINK}>
               My profile

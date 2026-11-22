@@ -22,6 +22,7 @@ import {
   SupplierStatus,
   TelemetryReport,
   TokenResponse,
+  WeeklyLocationPerformance,
 } from "./types";
 
 const DEFAULT_API_BASE_URL = "/backend";
@@ -259,6 +260,16 @@ export function getTelemetryReport(
   if (period.end_date) query.set("end_date", period.end_date);
   const suffix = query.size ? `?${query}` : "";
   return authJson<TelemetryReport>(`/telemetry/report${suffix}`, { signal });
+}
+
+export function getWeeklyLocationPerformance(
+  weekStart?: string,
+  signal?: AbortSignal
+): Promise<WeeklyLocationPerformance> {
+  const query = new URLSearchParams();
+  if (weekStart) query.set("week_start", weekStart);
+  const suffix = query.toString() ? `?${query}` : "";
+  return authJson<WeeklyLocationPerformance>(`/reporting/weekly-location-performance${suffix}`, { signal });
 }
 
 export function updateIncidentStatus(

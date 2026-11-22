@@ -1,4 +1,4 @@
-import { login, updateSupplierRate } from "../lib/api";
+import { getWeeklyLocationPerformance, login, updateSupplierRate } from "../lib/api";
 import { expireSession } from "../lib/auth";
 import { track } from "../lib/services/telemetry";
 
@@ -37,4 +37,22 @@ test("supplier changes include identifiers and field names only", async () => {
   (fetch as jest.Mock).mockResolvedValue({ ok: true, status: 200, json: async () => ({ id: 2, name: "Private supplier display name", country: "CO" }) });
   await updateSupplierRate(2, 120);
   expect(track).toHaveBeenCalledWith("supplier_record_updated", { supplier_id: "2", country: "CO", changed_fields: ["rate"] });
+});
+
+test("weekly reports use authenticated requests with an optional week", async () => {
+  localStorage.setItem("brasaland_access_token", "token");
+  const report = { week_start: "2026-11-09", locations: [] };
+  (fetch as jest.Mock).mockResolvedValue({ ok: true, status: 200, json: async () => report });
+  const signal = new AbortController().signal;
+
+  await expect(getWeeklyLocationPerformance("2026-11-09", signal)).resolves.toEqual(report);
+  expect(fetch).toHaveBeenCalledWith(
+    "/backend/reporting/weekly-location-performance?week_start=2026-11-09",
+    expect.objectContaining({ headers: expect.any(Headers), signal })
+  );
+  const headers = (fetch as jest.Mock).mock.calls[0][1].headers as Headers;
+  expect(headers.get("Authorization")).toBe("Bearer token");
+
+  await getWeeklyLocationPerformance();
+  expect((fetch as jest.Mock).mock.calls[1][0]).toBe("/backend/reporting/weekly-location-performance");
 });
