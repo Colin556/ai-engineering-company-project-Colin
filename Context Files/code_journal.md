@@ -203,3 +203,16 @@ Things to know
 Deleted virtualenv: /workspaces ran out of disk space, which broke services/api/.venv, so I deleted it. I rebuilt the environment at /tmp/api-venv. Recreate your own .venv once there is space on /workspaces.
 Tracked test database: services/api/data/test_telemetry.db shows as modified because the tests write to it. It is blocked for my tools, so I couldn't revert it. Run git checkout services/api/data/test_telemetry.db
 Schema additions: the destination table has three extra columns (source_event_count, revision, last_run_id). The KPI response has extra fields (computed_at, last_run_status, data_quality). These are extensions to the Part 1 design, so they need your approval.
+
+## 2026-11-22
+### DEV-53: Nightly Telemetry Script
+- Added `scripts/nightly_export.py`: resolves `target_date` (`TARGET_DATE` env or yesterday in UTC), exports that day's `telemetry_events` to `data/raw/telemetry_YYYY-MM-DD.csv` only if the file doesn't exist (written to a temp file and renamed), then runs the pipeline subprocess (`python -m data.pipelines.telemetry_kpi_daily.run --no-prefect`).
+- Added `services/job_runner.py` (create/update/query `job_runs`, incl. `has_processing_lock` and `has_completed_for_date`) and migration `services/api/migrations/002_create_job_runs.sql` (table, index on `(job_name, target_date)`, partial unique index so only one `processing` row per job).
+- Locking and idempotency: a `processing` row aborts the run silently; a `completed` row for the same `(job_name, target_date)` skips it as a duplicate. Any exception (incl. SIGTERM/Ctrl-C) sets the row to `failed` with the error message. A `kill -9` or crash can still leave a stuck `processing` row; no stale-lock recovery was added.
+- Trigger: OS cron in `infra/cron/nightly_export.cron` (`0 1 * * *`, UTC), separate from the API process. Documented in `docs/TELEMETRY_STORAGE.md`.
+- Verification: smoke-tested twice on SQLite. The CSV was exported once and reused on the second run; both runs ended `failed` (not `processing`) because `data.pipelines.telemetry_kpi_daily` was not importable here. The new SQL was not run on Postgres and the lock-race path was not tested.
+
+### DEV-53: Remaining manual steps (for the owner)
+- Content exclusion blocked my access to `.env`, `.env.example`, `data/pipelines/` and `data/raw/*.csv`, so I could not finish these:
+  1. Verify `PIPELINE_CMD` in `scripts/nightly_export.py` matches the Milestone 6 entry point; edit it if not.
+  2. Delete the stray test file `data/raw/telemetry_2026-01-15.csv` created by my smoke test.
