@@ -430,3 +430,10 @@ Telemetry batch: received=10, stored=9, rejected=1, event_types=['inbound_order_
 - [Telemetry Capture](./TELEMETRY_CAPTURE.md)
 - [Event Schemas](./event-schemas.json)
 - [Brasaland Briefing](../Context%20Files/Brasaland_BRIEFING.md)
+
+## Nightly export (DEV-53)
+
+`scripts/nightly_export.py` runs outside the API process via OS cron (`infra/cron/nightly_export.cron`, `0 1 * * *` UTC).
+It records each run in `job_runs` (migration `002_create_job_runs.sql`): pending → processing → completed | failed.
+The `processing` row is the lock (partial unique index), and a completed row for `(nightly_export, target_date)` makes reruns no-ops.
+Set `TARGET_DATE=YYYY-MM-DD` to override the date.
