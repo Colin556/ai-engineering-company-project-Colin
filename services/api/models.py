@@ -51,6 +51,18 @@ class IngredientExit(SQLModel, table=True):
     user_uuid: str = Field(min_length=1, max_length=36)
 
 
+class TaskDeadLetterQueue(SQLModel, table=True):
+    __tablename__ = "task_dead_letter_queue"
+    
+    id: int | None = Field(default=None, primary_key=True)
+    task_id: str = Field(unique=True, index=True, max_length=255)
+    task_name: str = Field(max_length=255)
+    attempt_number: int = Field(ge=1)
+    error_message: str
+    error_traceback: str | None = Field(default=None)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+
+
 class TelemetryEvent(SQLModel, table=True):
     __tablename__ = "telemetry_events"
     

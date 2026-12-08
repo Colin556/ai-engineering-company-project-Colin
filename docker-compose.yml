@@ -1,4 +1,37 @@
 services:
+  redis:
+    image: redis:7-alpine
+    container_name: brasaland-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --maxmemory-policy noeviction
+    networks:
+      - platform
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  flower:
+    image: mher/flower:2.0
+    container_name: brasaland-flower
+    ports:
+      - "5555:5555"
+    environment:
+      CELERY_BROKER_URL: redis://redis:6379/0
+      CELERY_RESULT_BACKEND: redis://redis:6379/0
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - platform
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:5555"]
+      interval: 15s
+      timeout: 10s
+      retries: 5
+
   ui:
     build:
       context: .
@@ -48,12 +81,17 @@ services:
     env_file:
       - ./services/api/.env
       - ./.env
+    environment:
+      REDIS_URL: redis://redis:6379/0
     ports:
       - "8000:8000"
     volumes:
       - ./services:/app
       - ./docs/event-schemas.json:/docs/event-schemas.json:ro
       - backend_data:/data
+    depends_on:
+      redis:
+        condition: service_healthy
     networks:
       - platform
     healthcheck:

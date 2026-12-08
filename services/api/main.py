@@ -3,11 +3,15 @@
 Wires the account, supplier and incident routes into one FastAPI app. The
 incident endpoints use the same validation/analysis logic as scripts/analyze.py:
 
-    POST /api/incidents/analyze          - upload a CSV, get the summary as JSON
+    POST /api/incidents/analyze          - upload a CSV, enqueue async analysis
     GET  /api/incidents/results/export    - download the last analysis as CSV
+    GET  /api/tasks/{task_id}            - check async task status
 
 Run with:
     uvicorn main:app --reload --port 8000
+
+Workers are started separately with:
+    celery -A services.celery_app worker --loglevel=info
 """
 
 from __future__ import annotations
@@ -23,11 +27,11 @@ from fastapi import Depends, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, StreamingResponse
+from pydantic import BaseModel
 
 from accounts import auth_router, get_current_user, profiles_router, users_router
 from database import initialize_inventory
 from incident_analysis import (
-    analyze,
     load_records_from_text,
     metrics_to_json,
     to_export_rows,
@@ -37,9 +41,28 @@ from incidents import validation_message
 from reporting.router import router as reporting_router
 from routers.inventory import router as inventory_router
 from routers.telemetry import router as telemetry_router
+from routers.tasks import router as tasks_router
 from schemas import IncidentAnalysisResponse, UserResponse
 from suppliers import router as suppliers_router
 from suppliers import seed_suppliers
+
+# Import Celery app for task enqueueing
+import sys
+from pathlib import Path
+
+# Add parent directory to sys.path if not already there
+parent_dir = str(Path(__file__).resolve().parents[1])
+if parent_dir not in sys.path:
+    sys.path.insert(0, parent_dir)
+
+try:
+    from celery_app import app as celery_app
+except ImportError:
+    # Fallback for Docker or different deployment scenarios
+    try:
+        from api.celery_app import app as celery_app
+    except ImportError:
+        raise ImportError("Could not import celery_app from either 'celery_app' or 'api.celery_app'")
 
 
 @asynccontextmanager
@@ -67,6 +90,7 @@ app.include_router(incidents_router)
 app.include_router(inventory_router)
 app.include_router(telemetry_router)
 app.include_router(reporting_router)
+app.include_router(tasks_router)
 
 
 @app.middleware("http")
@@ -126,13 +150,23 @@ async def unexpected_error_handler(_, exc: Exception):
 _last_metrics: dict | None = None
 
 
-@app.post("/api/incidents/analyze", response_model=IncidentAnalysisResponse)
+class TaskResponse(BaseModel):
+    """Response when a task is enqueued."""
+
+    task_id: str
+    status: str
+
+
+@app.post("/api/incidents/analyze", response_model=TaskResponse, status_code=202)
 async def analyze_incidents(
     file: UploadFile = File(...),
     _: UserResponse = Depends(get_current_user),
 ):
-    global _last_metrics
+    """Analyze incident CSV data asynchronously.
 
+    Returns 202 Accepted immediately with a task_id. Use GET /api/tasks/{task_id}
+    to check the analysis status and retrieve results when complete.
+    """
     if not file.filename or not file.filename.lower().endswith(".csv"):
         raise HTTPException(status_code=400, detail="File must be a .csv file.")
 
@@ -149,10 +183,19 @@ async def analyze_incidents(
     if not rows:
         raise HTTPException(status_code=400, detail="The CSV file has no data rows.")
 
-    metrics = analyze(rows)
-    _last_metrics = metrics
+    # Enqueue the analysis task
+    task = celery_app.send_task(
+        "celery_app.analyze_incidents_task",
+        args=[text],
+        queue="incident_analysis",
+    )
 
-    return metrics_to_json(metrics)
+    logging.getLogger(__name__).info(
+        "Incident analysis task enqueued",
+        extra={"task_id": task.id},
+    )
+
+    return {"task_id": task.id, "status": "pending"}
 
 
 @app.get(

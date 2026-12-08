@@ -19,8 +19,11 @@ brasaland_api.egg-info/dependency_links.txt
 brasaland_api.egg-info/entry_points.txt
 brasaland_api.egg-info/requires.txt
 brasaland_api.egg-info/top_level.txt
+reporting/__init__.py
+reporting/router.py
 routers/__init__.py
 routers/inventory.py
+routers/tasks.py
 routers/telemetry.py
 telemetry/__init__.py
 telemetry/analysis.py
@@ -32,6 +35,7 @@ tests/test_incident_seeder.py
 tests/test_incidents.py
 tests/test_inventory.py
 tests/test_password.py
+tests/test_reporting.py
 tests/test_supplier_edge_cases.py
 tests/test_suppliers.py
 tests/test_telemetry.py

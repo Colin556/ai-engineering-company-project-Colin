@@ -13,11 +13,29 @@ from datetime import date
 from pathlib import Path
 from uuid import uuid4
 
-from fastapi import APIRouter, BackgroundTasks, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict
 
 from accounts import get_current_user
 from schemas import UserResponse
+
+# Import Celery app for task enqueueing
+import sys
+from pathlib import Path
+
+# Add parent directory to sys.path if not already there
+parent_dir = str(Path(__file__).resolve().parents[2])
+if parent_dir not in sys.path:
+    sys.path.insert(0, parent_dir)
+
+try:
+    from celery_app import app as celery_app
+except ImportError:
+    # Fallback for Docker or different deployment scenarios
+    try:
+        from api.celery_app import app as celery_app
+    except ImportError:
+        raise ImportError("Could not import celery_app from either 'celery_app' or 'api.celery_app'")
 
 # Repo layout: <root>/services/api/reporting/router.py; image layout: /app/api/reporting/router.py.
 # In both, parents[3] is the directory that contains pipelines/data.
@@ -97,23 +115,16 @@ def latest_pipeline_run() -> dict:
     return run
 
 
-def _run_flow(run_id: str, week_start: date | None, triggered_by: str) -> None:
-    try:
-        from pipelines.pipeline import weekly_location_performance_flow
-
-        weekly_location_performance_flow(
-            week_start=week_start, trigger="manual", triggered_by=triggered_by, run_id=run_id)
-    except Exception:
-        # The flow records its own failure on the run row; the request has already returned.
-        logger.exception("Manual pipeline run %s failed", run_id)
-
-
 @router.post("/pipeline-runs", response_model=PipelineRunAccepted, status_code=202)
 def trigger_pipeline_run(
-    background_tasks: BackgroundTasks,
     payload: PipelineRunTrigger = Body(default_factory=PipelineRunTrigger),
     user: UserResponse = Depends(get_current_user),
 ) -> dict:
+    """Trigger a data pipeline run asynchronously.
+
+    Returns 202 Accepted immediately with a run_id. Use GET /api/tasks/{task_id}
+    to check the pipeline execution status.
+    """
     if user.role not in {"admin", "manager"}:
         raise HTTPException(status_code=403, detail="Only managers can trigger a pipeline run.")
     if payload.week_start is not None and payload.week_start.weekday() != 0:
@@ -126,5 +137,17 @@ def trigger_pipeline_run(
         raise HTTPException(status_code=409, detail={"message": "A run is already in progress.",
                                                      "active_run_id": active["run_id"]})
     run_id = str(uuid4())
-    background_tasks.add_task(_run_flow, run_id, payload.week_start, user.id)
+
+    # Enqueue the pipeline run as a Celery task
+    task = celery_app.send_task(
+        "celery_app.trigger_pipeline_run_task",
+        args=[run_id, payload.week_start.isoformat() if payload.week_start else None, user.id],
+        queue="reporting",
+    )
+
+    logger.info(
+        "Pipeline run task enqueued",
+        extra={"run_id": run_id, "task_id": task.id},
+    )
+
     return {"run_id": run_id, "status": "scheduled"}

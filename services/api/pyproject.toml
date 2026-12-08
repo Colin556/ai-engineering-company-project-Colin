@@ -3,7 +3,9 @@ name = "brasaland-api"
 version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
+    "celery[redis]>=5.3",
     "fastapi>=0.115",
+    "flower>=2.0",
     "jsonschema>=4.23",
     "libpass[bcrypt]>=1.9",
     "pandas>=2.2",
@@ -13,6 +15,7 @@ dependencies = [
     "python-dotenv>=1.0",
     "python-jose[cryptography]>=3.3",
     "python-multipart>=0.0.9",
+    "redis>=5.0",
     "sqlmodel>=0.0.48",
     "tinydb>=4.8",
     "uvicorn[standard]>=0.30",
