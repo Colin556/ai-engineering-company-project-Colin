@@ -18,3 +18,5 @@ pipelines/data/eval/*
 !pipelines/data/eval/.gitkeep
 pipelines/data/raw/*
 !pipelines/data/raw/.gitkeep
+
+/**/*/node_modules
