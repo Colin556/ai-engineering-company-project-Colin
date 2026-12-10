@@ -1,0 +1,5 @@
+# Nightly telemetry export + KPI pipeline, 01:00 UTC. Install: crontab infra/cron/nightly_export.cron
+# Adjust REPO to the checkout path; DATABASE_URL must be available to cron (see .env).
+CRON_TZ=UTC
+REPO=/workspaces/ai-engineering-company-project-Colin
+0 1 * * * cd $REPO && set -a && . ./.env && set +a && python scripts/nightly_export.py >> $REPO/data/raw/nightly_export.log 2>&1

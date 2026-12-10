@@ -1,0 +1,285 @@
+================================================================================
+                   MODEL EVALUATION SUMMARY - COMPLETE
+================================================================================
+
+PROJECT: Technical Evaluation of Sales Forecasting Model
+DATE: December 8, 2024
+MODEL: Random Forest (100 trees, max_depth=15)
+DATASET: Brasaland historical sales (96 months training)
+STRATEGY: Learning curves + temporal cross-validation (5 folds)
+
+================================================================================
+                            KEY FINDINGS
+================================================================================
+
+DIAGNOSIS: OVERFITTING ⚠️
+
+The model memorizes training patterns but fails to generalize.
+- Training MAE: $12,732 (3.1% of mean sales)
+- Validation MAE: $33,272 (8.1% of mean sales)
+- Gap: $20,540 (161% of training error)
+
+This 2.6× error ratio indicates the model has fit noise, not signal.
+
+================================================================================
+                          EVIDENCE & ANALYSIS
+================================================================================
+
+LEARNING CURVES (Training vs Validation Error Across Dataset Sizes)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Training Size | Train MAE | Val MAE  | Gap      | Diagnosis
+──────────────┼───────────┼──────────┼──────────┼───────────────
+20% ( 19 smp) | $16,038   | $97,941  | +81,903  | Severe gap
+30% ( 28 smp) | $14,930   | $83,028  | +68,098  | Persistent gap
+40% ( 38 smp) | $14,805   | $70,743  | +55,938  | Curves diverge
+50% ( 48 smp) | $13,587   | $57,838  | +44,251  | Still separated
+60% ( 57 smp) | $12,668   | $53,734  | +41,066  | No convergence
+70% ( 67 smp) | $13,428   | $41,879  | +28,451  |
+80% ( 76 smp) | $13,664   | $41,026  | +27,362  |
+90% ( 86 smp) | $13,081   | $34,409  | +21,328  |
+100% (96 smp) | $12,732   | $33,272  | +20,540  | ← FINAL STATE
+──────────────┴───────────┴──────────┴──────────┴───────────────
+
+Pattern: Both curves remain high and far apart. No convergence → OVERFITTING
+
+Visualization: data/eval/learning_curve.png (4-panel: MAE, RMSE, feature importance)
+
+TEMPORAL CROSS-VALIDATION (5 Folds, Chronologically Ordered)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+Fold | Train Period        | Train MAE | Val MAE  | Gap      | Gap %
+─────┼─────────────────────┼───────────┼──────────┼──────────┼──────
+  1  | 2014-01→2016-07     | $13,501   | $39,206  | +25,704  | 190%
+  2  | 2014-01→2017-11     | $13,224   | $25,527  | +12,303  | 93%
+  3  | 2014-01→2019-03     | $12,027   | $30,729  | +18,702  | 155%
+  4  | 2014-01→2020-06     | $11,634   | $43,311  | +31,677  | 272% ← COVID
+  5  | 2014-01→2021-10     | $13,272   | $27,587  | +14,315  | 108%
+─────┴─────────────────────┴───────────┴──────────┴──────────┴──────
+Mean  |                    | $12,732   | $33,272  | +20,540  | 161%
+StdDv |                    | ±841      | ±7,661   | ±7,836   | ±70%
+
+Stability: HIGH VARIANCE
+- Train consistency: ±6.6% (stable)
+- Val consistency: ±23.0% (poor)
+- Fold gap variance: ±70% (unreliable)
+
+Fold 4 (COVID period) shows worst performance: 272% gap, indicating the model
+cannot handle structural breaks in the data.
+
+Temporal CV Tests: ✅ 7/7 PASSING
+- Chronological order preserved
+- No look-ahead bias
+- No fold overlap
+- Lag features properly isolated
+- Full coverage verified
+
+================================================================================
+                        ROOT CAUSE ANALYSIS
+================================================================================
+
+PRIMARY CAUSE: Model Complexity > Data Capacity
+─────────────────────────────────────────────
+Current Configuration:
+  • 100 decision trees
+  • max_depth=15 → 2^15 = 32,768 possible leaf nodes
+  • min_samples_split=5 → splits occur with minimal samples
+  • min_samples_leaf=2 → leaves can contain 2 samples
+  • Dataset: 96 training samples, 11 features
+
+Analysis:
+  The model has ~300× more capacity (32,768 leaves) than training samples (96).
+  This extreme imbalance allows fitting to noise, not patterns.
+
+Feature Dependency:
+  • sales_ma_3 (3-month average): 73.7% of importance
+  • All other features: <6% each
+  
+  The model essentially learns: "predict future ≈ recent average"
+  This captures momentum but misses causation. When momentum reverses
+  (structural break, promotion, economic shock), the model fails.
+
+External Factor Deficiency:
+  Sales depend on unmeasured factors:
+    - Marketing spend and type (discount, campaign, etc.)
+    - Local promotions and events
+    - Macro indicators (GDP growth, exchange rates, tourism)
+    - Competitor activity
+    - Pricing changes
+    - Seasonality beyond calendar month
+
+  Without these signals, the model fits training noise instead of patterns.
+
+================================================================================
+                     CORRECTIVE ACTIONS (Priority Order)
+================================================================================
+
+PHASE 1: Reduce Model Complexity (Immediate, 1 day)
+─────────────────────────────────────────────────────
+
+Action:
+  Current: RandomForestRegressor(n_estimators=100, max_depth=15,
+                                 min_samples_split=5, min_samples_leaf=2)
+  
+  Proposed: RandomForestRegressor(n_estimators=50, max_depth=8,
+                                  min_samples_split=10, min_samples_leaf=5)
+
+Rationale:
+  • n_estimators: 100→50 (fewer trees, reduced memorization capacity)
+  • max_depth: 15→8 (32,768→256 leaf nodes; still sufficient for 96 samples)
+  • min_samples_split: 5→10 (require 10% of data before splitting)
+  • min_samples_leaf: 2→5 (each leaf must have ≥5 samples)
+
+Expected Impact:
+  • Val MAE: $33.3k → $25-28k (20% improvement)
+  • Train MAE: $12.7k → $18-20k (expected rise due to regularization)
+  • Train-val gap: 161% → ~100% (acceptable threshold)
+
+Validation Criteria:
+  ✅ Proceed if: Val MAE < $28k AND gap < 100%
+  ❌ Escalate if: Val MAE > $28k OR gap > 120%
+
+PHASE 2: Enrich Features with External Predictors (3-4 weeks)
+──────────────────────────────────────────────────────────────
+
+Why Needed:
+  Phase 1 reduces overfitting, but doesn't solve underdetermined problem.
+  Current R² = -0.015 (explains 0% of variance). External features are
+  necessary for meaningful predictions.
+
+Add These Features:
+
+  1. Marketing Spend (monthly, by location)
+     - USD, promotional discount %, campaign type
+     - Source: Finance/Marketing database
+     - Expected impact: Highest coefficient in model
+  
+  2. Promotions & Events (categorical)
+     - None, 5% discount, 10% discount, holiday/seasonal event
+     - Source: Operations/POS system
+     - Expected impact: Explains spikes and dips
+  
+  3. Macro Indicators (monthly, downloadable)
+     - CPI (inflation proxy)
+     - Exchange rate USD/COP (affects purchasing power)
+     - Tourist arrivals (affects foot traffic)
+     - Competitor activity metrics (if available)
+     - Source: World Bank, national banks, tourism boards
+  
+  4. Day-of-Week & Holiday Effects
+     - Weekend (1) vs Weekday (0)
+     - Holiday flags (Christmas, Independence Day, Carnival, etc.)
+     - Source: Business calendar, POS data
+
+Expected Impact After Enrichment:
+  • R² improves from -0.015 to ≥ 0.4-0.5 (strong improvement)
+  • Val MAE drops to $15-20k (40-50% reduction)
+  • Model explains actual business drivers
+  • Cross-validation variance decreases (fold-to-fold stability)
+
+PHASE 3: Rebalance Hyperparameters (1 week)
+──────────────────────────────────────────
+
+After adding features, re-tune based on new learning curves:
+  • If val-train gap < 80%, slightly increase complexity
+  • If new features are highly important (>10% each), adjust n_estimators
+  • Use GridSearchCV to find optimal max_depth for new feature set
+
+================================================================================
+                          STAGING GO/NO-GO CRITERIA
+================================================================================
+
+Before approving move to staging, BOTH conditions must be met:
+
+  CONDITION 1 (Performance): Val MAE < $25k
+    Current: $33.3k
+    Required: < $25k (25% improvement minimum)
+    After Phase 1-2 Expected: $15-20k ✅
+
+  CONDITION 2 (Stability): Fold gap variance < 50% of mean
+    Current: ±70% of mean
+    Required: < ±50% of mean
+    After Phase 1-2 Expected: < ±40% ✅
+
+Go/No-Go Decision:
+  ✅ GO TO STAGING if both conditions met after Phase 1-2
+  ❌ NO-GO if either metric fails; return to Phase 1 with stricter parameters
+
+================================================================================
+                          FILES & DELIVERABLES
+================================================================================
+
+Code:
+  ✅ pipelines/model_evaluation.py (450 lines)
+     - ModelEvaluator class with learning curves and temporal CV
+     - Methods: prepare_data(), compute_learning_curve(), 
+       temporal_cross_validation(), diagnose_model(), visualize_learning_curve()
+  
+  ✅ tests/pipelines/test_temporal_cv.py (280 lines)
+     - 7 unit tests for temporal cross-validation
+     - All tests PASSING: chronological order, no look-ahead bias, 
+       no overlap, continuity, lag leakage, coverage, fold progression
+
+Documentation:
+  ✅ MODEL_EVALUATION_REPORT.md (10K)
+     - Answers all 3 required questions with evidence
+     - Root cause analysis (complexity vs data capacity)
+     - Specific corrective actions (Phases 1-3)
+     - Implementation timeline and go/no-go criteria
+  
+  ✅ data/eval/learning_curve.png
+     - 4-panel visualization: MAE curve, RMSE curve, feature importance,
+       training/validation error progression
+     - Clearly shows overfitting pattern
+
+Logs:
+  ✅ Full evaluation run output with learning curve tables
+  ✅ Temporal CV fold-by-fold results (5 folds, all metrics)
+  ✅ Diagnosis classification with evidence
+
+================================================================================
+                            NEXT ACTIONS
+================================================================================
+
+IMMEDIATE (This Week):
+  1. Review MODEL_EVALUATION_REPORT.md with tech lead
+  2. Approve Phase 1 complexity reduction
+  3. Implement new hyperparameters in model_evaluation.py
+
+SHORT TERM (Week 2-3):
+  4. Re-run evaluation with Phase 1 params
+  5. Collect external predictors (marketing, promotions, macro data)
+  6. Engineer external features
+
+MEDIUM TERM (Week 4-6):
+  7. Implement Phase 2 (add external features)
+  8. Re-evaluate with Phase 2 added
+  9. Decision point: Go/No-Go to staging
+
+PRODUCTION:
+  10. If Go: Deploy to staging with Phase 1-2 changes
+  11. Monitor performance on staging for 2 weeks
+  12. If stable, promote to production
+
+================================================================================
+                             CONCLUSION
+================================================================================
+
+The model is OVERFITTING due to excessive complexity relative to available data
+and lack of external predictors. The 2.6× gap between training and validation
+error, combined with 70% variance across cross-validation folds, makes it
+unsuitable for production.
+
+RECOMMENDED ACTION: Implement Phase 1 (reduce complexity) immediately,
+then Phase 2 (add external predictors) before staging approval.
+
+Expected Timeline: 4-6 weeks to staging approval with both phases complete.
+
+Expected Outcome: Val MAE < $25k, fold variance < 50%, R² ≥ 0.4,
+production-ready model for inventory and sales planning.
+
+================================================================================
+Report Generated: Dec 8, 2024
+Model Version: Random Forest, n_estimators=100, max_depth=15
+Next Review: After Phase 1 implementation
+================================================================================

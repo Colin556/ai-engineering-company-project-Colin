@@ -1,0 +1,57 @@
+[project]
+name = "brasaland-api"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "celery[redis]>=5.3",
+    "fastapi>=0.115",
+    "flower>=2.0",
+    "jsonschema>=4.23",
+    "libpass[bcrypt]>=1.9",
+    "pandas>=2.2",
+    "prefect>=3",
+    "psycopg2-binary>=2.9.13",
+    "pydantic[email]>=2.10",
+    "python-dotenv>=1.0",
+    "python-jose[cryptography]>=3.3",
+    "python-multipart>=0.0.9",
+    "redis>=5.0",
+    "sqlmodel>=0.0.48",
+    "tinydb>=4.8",
+    "uvicorn[standard]>=0.30",
+]
+
+[project.scripts]
+seed = "suppliers:run_seed"
+seed-inventory = "seed_inventory:run_seed"
+
+[dependency-groups]
+dev = [
+    "httpx>=0.28",
+    "pytest>=8.3",
+    "pytest-cov>=7.1.0",
+]
+
+[build-system]
+requires = ["setuptools>=75"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+py-modules = [
+    "accounts",
+    "core",
+    "database",
+    "emails",
+    "incident_analysis",
+    "incident_catalog",
+    "incidents",
+    "main",
+    "models",
+    "response_cache",
+    "schemas",
+    "seed_inventory",
+    "suppliers",
+]
+
+[tool.setuptools.packages.find]
+include = ["reporting*", "routers*", "telemetry*"]
