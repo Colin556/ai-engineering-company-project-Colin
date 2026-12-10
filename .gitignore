@@ -20,3 +20,5 @@ pipelines/data/raw/*
 !pipelines/data/raw/.gitkeep
 
 /**/*/node_modules
+.venv/
+/**/*/.venv
