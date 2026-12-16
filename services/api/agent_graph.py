@@ -15,14 +15,19 @@ Responsibilities:
 import json
 import logging
 import os
+import re
 from typing import Optional, TypedDict
-from datetime import datetime
+from datetime import datetime, timezone
 
 from langgraph.graph import StateGraph, END
 from langgraph.checkpoint.memory import MemorySaver
 
 from qdrant_client import QdrantClient
 from rag_pipeline import retrieve, generate_answer, get_qdrant_client
+from agent_tools import (
+    lookup_incident, search_incidents, IncidentInfo,
+    lookup_inventory_product, search_inventory_products, InventoryInfo
+)
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +61,16 @@ class AgentState(TypedDict, total=False):
     # Retrieved context (populated by retrieve node)
     context_chunks: list[dict]  # Chunks from Qdrant with text, source_document, section, score
     
+    # Tool results (populated by tool nodes)
+    incident_lookup_result: Optional[str]  # JSON string of IncidentInfo or error message
+    inventory_lookup_result: Optional[str]  # JSON string of InventoryInfo or error message
+    
+    # Tool service URLs and tokens (for routing decisions)
+    incident_service_url: Optional[str]
+    incident_service_token: Optional[str]
+    inventory_service_url: Optional[str]
+    inventory_service_token: Optional[str]
+    
     # Final answer (populated by generate node)
     answer: str
     
@@ -64,6 +79,7 @@ class AgentState(TypedDict, total=False):
     
     # Node routing decision
     nodes_executed: list[str]  # Track which nodes have run, for validation
+    tools_used: list[str]  # Track which tools were invoked ("rag", "incident", "inventory")
 
 
 # ============================================================================
@@ -165,6 +181,10 @@ def generate_answer_node(state: AgentState) -> AgentState:
     """
     Generate an answer from the retrieved context using the generation LLM.
     
+    When tool results are present (incident or inventory lookup), incorporates
+    them into the context before generation. This ensures tool results are
+    prioritized and included in the answer.
+    
     This node reuses the generate_answer() function from rag_pipeline.py with
     context already retrieved by retrieve_context_node. It does NOT call
     the monolithic query() function, ensuring the flow remains explicit.
@@ -172,23 +192,49 @@ def generate_answer_node(state: AgentState) -> AgentState:
     node_name = "generate_answer"
     trace_entry = {
         "node": node_name,
-        "timestamp": datetime.now().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
         "input_summary": {
             "question_len": len(state["question"]),
-            "context_chunks": len(state.get("context_chunks", []))
+            "context_chunks": len(state.get("context_chunks", [])),
+            "tool_results": len([t for t in state.get("tools_used", []) if t])
         },
     }
     
     try:
+        # Prepare context from both RAG and tools
+        context_chunks = state.get("context_chunks", [])
+        tool_context = []
+        
+        # Include tool results if available
+        if state.get("incident_lookup_result"):
+            tool_context.append({
+                "text": f"Support Ticket Information: {state['incident_lookup_result']}",
+                "source_document": "incident_manager",
+                "section": "ticket_lookup"
+            })
+        
+        if state.get("inventory_lookup_result"):
+            tool_context.append({
+                "text": f"Inventory Information: {state['inventory_lookup_result']}",
+                "source_document": "inventory_manager",
+                "section": "inventory_lookup"
+            })
+        
+        # Combine: tool results first (higher priority), then RAG results
+        combined_context = tool_context + context_chunks
+        
         answer = generate_answer(
             question=state["question"],
-            context_chunks=state["context_chunks"],
+            context_chunks=combined_context,
             generation_api_url=state["generation_api_url"],
             generation_api_key=state.get("generation_api_key"),
             model_id=state["model_id"]
         )
         
-        trace_entry["output_summary"] = {"answer_len": len(answer)}
+        trace_entry["output_summary"] = {
+            "answer_len": len(answer),
+            "sources_used": state.get("tools_used", [])
+        }
         
         state["answer"] = answer
         state["nodes_executed"] = state.get("nodes_executed", []) + [node_name]
@@ -243,6 +289,194 @@ def handle_no_context_node(state: AgentState) -> AgentState:
 
 
 # ============================================================================
+# Tool Detection & Routing
+# ============================================================================
+
+def should_use_tools(question: str) -> dict[str, bool]:
+    """
+    Analyze question to decide which tools might be needed.
+    
+    Uses heuristics to detect:
+    - Incident/ticket questions: "ticket 482", "status of incident", "support ticket", etc.
+    - Inventory questions: "stock of", "do we have", "inventory", "product", "in stock", etc.
+    
+    Returns dict with keys:
+        - incident: bool - true if incident tool might be needed
+        - inventory: bool - true if inventory tool might be needed
+    """
+    q_lower = question.lower().strip()
+    
+    # Incident patterns
+    incident_patterns = [
+        r'ticket\s+#?(\d+)',  # "ticket 123", "ticket #123"
+        r'incident\s+#?(\d+)',  # "incident 123"
+        r'support\s+ticket',
+        r'ticket.*status',
+        r'status.*ticket',
+        r'what.*(?:ticket|incident|support)',
+        r'(?:ticket|incident|support).*(?:status|update)',
+    ]
+    
+    # Inventory patterns
+    inventory_patterns = [
+        r'stock\s+of\s+(\w+)',  # "stock of coffee"
+        r'do\s+we\s+have\s+(\w+)',  # "do we have sugar"
+        r'inventory\s+for\s+(\w+)',
+        r'product\s+(?:availability|stock)',
+        r'(?:in\s+stock|available)\s+(\w+)',
+        r'how\s+much\s+(\w+)\s+(?:do\s+we\s+have|in\s+stock)',
+    ]
+    
+    incident_match = any(re.search(p, q_lower) for p in incident_patterns)
+    inventory_match = any(re.search(p, q_lower) for p in inventory_patterns)
+    
+    return {
+        "incident": incident_match,
+        "inventory": inventory_match,
+    }
+
+
+def lookup_incident_tool_node(state: AgentState) -> AgentState:
+    """
+    Tool node: Look up an incident by ticket ID or search filters.
+    
+    Extracts ticket ID from question and queries the incident service.
+    If ticket found, stores result in state; if not found or service error,
+    provides honest fallback response.
+    """
+    node_name = "lookup_incident"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    trace_entry = {
+        "node": node_name,
+        "timestamp": timestamp,
+        "input_summary": {"question": state.get("question", "")[:100]},
+    }
+    
+    incident_service_url = state.get("incident_service_url")
+    incident_service_token = state.get("incident_service_token", "")
+    
+    if not incident_service_url:
+        logger.warning(f"{node_name}: incident_service_url not configured")
+        result = "Service unavailable: incident manager not configured"
+        state["incident_lookup_result"] = result
+        trace_entry["output_summary"] = {"result": result}
+        state["trace"] = state.get("trace", []) + [trace_entry]
+        return state
+    
+    # Extract ticket ID from question
+    q_lower = state.get("question", "").lower()
+    match = re.search(r'ticket\s+#?(\d+)|incident\s+#?(\d+)', q_lower)
+    
+    if not match:
+        logger.info(f"{node_name}: Could not extract ticket ID from question")
+        result = "Could not extract ticket ID from your question"
+        state["incident_lookup_result"] = result
+        trace_entry["output_summary"] = {"result": result}
+        state["trace"] = state.get("trace", []) + [trace_entry]
+        return state
+    
+    ticket_id = int(match.group(1) or match.group(2))
+    logger.info(f"{node_name}: Looking up ticket {ticket_id}")
+    
+    # Call tool to lookup incident
+    incident = lookup_incident(ticket_id, incident_service_url, incident_service_token)
+    
+    if incident:
+        result = json.dumps(incident.to_dict())
+        logger.info(f"{node_name}: Found ticket {ticket_id}: {incident.status}")
+    else:
+        result = f"Could not confirm ticket #{ticket_id}'s status right now"
+        logger.warning(f"{node_name}: Could not lookup ticket {ticket_id}")
+    
+    state["incident_lookup_result"] = result
+    state["nodes_executed"] = state.get("nodes_executed", []) + [node_name]
+    state["tools_used"] = state.get("tools_used", []) + ["incident"]
+    
+    trace_entry["output_summary"] = {
+        "ticket_id": ticket_id,
+        "result_type": "incident_found" if incident else "incident_not_found"
+    }
+    state["trace"] = state.get("trace", []) + [trace_entry]
+    
+    return state
+
+
+def lookup_inventory_tool_node(state: AgentState) -> AgentState:
+    """
+    Tool node: Look up an inventory product by name or ID.
+    
+    Extracts product name from question and queries the inventory service.
+    Returns stock level and availability info.
+    """
+    node_name = "lookup_inventory"
+    timestamp = datetime.now(timezone.utc).isoformat()
+    trace_entry = {
+        "node": node_name,
+        "timestamp": timestamp,
+        "input_summary": {"question": state.get("question", "")[:100]},
+    }
+    
+    inventory_service_url = state.get("inventory_service_url")
+    inventory_service_token = state.get("inventory_service_token", "")
+    
+    if not inventory_service_url:
+        logger.warning(f"{node_name}: inventory_service_url not configured")
+        result = "Service unavailable: inventory manager not configured"
+        state["inventory_lookup_result"] = result
+        trace_entry["output_summary"] = {"result": result}
+        state["trace"] = state.get("trace", []) + [trace_entry]
+        return state
+    
+    # Try to extract product name from question
+    q_lower = state.get("question", "").lower()
+    match = re.search(
+        r'stock\s+of\s+([a-z]+)|do\s+we\s+have\s+([a-z]+)|(?:in\s+stock|available)\s+([a-z]+)',
+        q_lower
+    )
+    
+    if not match:
+        logger.info(f"{node_name}: Could not extract product name from question")
+        result = "Could not extract product name from your question"
+        state["inventory_lookup_result"] = result
+        trace_entry["output_summary"] = {"result": result}
+        state["trace"] = state.get("trace", []) + [trace_entry]
+        return state
+    
+    product_name = match.group(1) or match.group(2) or match.group(3)
+    logger.info(f"{node_name}: Looking up inventory for product: {product_name}")
+    
+    # Search inventory products (since we extracted name, not ID)
+    products = search_inventory_products(inventory_service_url=inventory_service_url, 
+                                       auth_token=inventory_service_token)
+    
+    # Find matching product
+    matching_product = None
+    for product in products:
+        if product_name.lower() in product.name.lower() or product_name.lower() == product.name.lower():
+            matching_product = product
+            break
+    
+    if matching_product:
+        result = json.dumps(matching_product.to_dict())
+        logger.info(f"{node_name}: Found product {matching_product.name}: {matching_product.current_stock} in stock")
+    else:
+        result = f"Could not find product '{product_name}' in inventory"
+        logger.warning(f"{node_name}: Could not find product {product_name}")
+    
+    state["inventory_lookup_result"] = result
+    state["nodes_executed"] = state.get("nodes_executed", []) + [node_name]
+    state["tools_used"] = state.get("tools_used", []) + ["inventory"]
+    
+    trace_entry["output_summary"] = {
+        "product_name": product_name,
+        "result_type": "product_found" if matching_product else "product_not_found"
+    }
+    state["trace"] = state.get("trace", []) + [trace_entry]
+    
+    return state
+
+
+# ============================================================================
 # Conditional Routing Logic
 # ============================================================================
 
@@ -256,6 +490,48 @@ def should_retrieve(state: AgentState) -> str:
     # If answer is already set (error from validate_question), skip to end
     if state.get("answer"):
         return "end"
+    
+    return "retrieve"
+
+
+def should_use_incident_tool(state: AgentState) -> str:
+    """
+    Decide whether to route to incident lookup tool or check for inventory.
+    
+    Returns:
+        "incident_lookup" if question mentions tickets/incidents
+        "check_inventory" if no incident (check for inventory)
+        "retrieve" if neither incident nor inventory needed
+        "end" if validation failed
+    """
+    # If validation failed (answer already set), skip to end
+    if state.get("answer"):
+        return "end"
+    
+    # Check what tools might be needed
+    tool_decision = should_use_tools(state.get("question", ""))
+    
+    if tool_decision["incident"]:
+        return "incident_lookup"
+    elif tool_decision["inventory"]:
+        return "check_inventory"
+    else:
+        # Neither incident nor inventory needed; skip tools, go straight to RAG
+        return "retrieve"
+
+
+def should_route_after_incident(state: AgentState) -> str:
+    """
+    After incident lookup, decide whether to also check inventory or proceed to RAG.
+    
+    Returns:
+        "inventory_lookup" if question also mentions inventory/stock
+        "retrieve" otherwise (go straight to RAG)
+    """
+    tool_decision = should_use_tools(state.get("question", ""))
+    
+    if tool_decision["inventory"]:
+        return "inventory_lookup"
     
     return "retrieve"
 
@@ -281,15 +557,27 @@ def should_generate(state: AgentState) -> str:
 
 def build_rag_agent_graph():
     """
-    Build and compile the RAG agent graph.
+    Build and compile the RAG agent graph with tool support.
     
-    The graph structure:
+    Graph structure (with Part 2 tools):
         validate_question
             ↓ (conditional)
-            ├→ retrieve_context
+            ├→ lookup_incident (if ticket mentioned)
+            │   ↓ (conditional)
+            │   ├→ lookup_inventory (if stock also mentioned)
+            │   │   ↓
+            │   │   └→ retrieve_context
+            │   └→ retrieve_context (if only ticket mentioned)
+            │
+            ├→ lookup_inventory (if stock mentioned, no ticket)
+            │   ↓
+            │   └→ retrieve_context
+            │
+            ├→ retrieve_context (RAG, no tools needed)
             │   ↓ (conditional)
             │   ├→ generate_answer → END
             │   └→ handle_no_context → END
+            │
             └→ END (if validation failed)
     
     Returns:
@@ -302,6 +590,8 @@ def build_rag_agent_graph():
     
     # Add nodes
     workflow.add_node("validate_question", validate_question)
+    workflow.add_node("lookup_incident", lookup_incident_tool_node)
+    workflow.add_node("lookup_inventory", lookup_inventory_tool_node)
     workflow.add_node("retrieve_context", retrieve_context_node)
     workflow.add_node("generate_answer", generate_answer_node)
     workflow.add_node("handle_no_context", handle_no_context_node)
@@ -309,16 +599,32 @@ def build_rag_agent_graph():
     # Set entry point
     workflow.set_entry_point("validate_question")
     
-    # Add edges with conditions
+    # Main routing from validation: decide which path to take
     workflow.add_conditional_edges(
         "validate_question",
-        should_retrieve,
+        should_use_incident_tool,
         {
+            "incident_lookup": "lookup_incident",
+            "check_inventory": "lookup_inventory",
             "retrieve": "retrieve_context",
             "end": END
         }
     )
     
+    # After incident lookup, decide whether to also check inventory or proceed to RAG
+    workflow.add_conditional_edges(
+        "lookup_incident",
+        should_route_after_incident,
+        {
+            "inventory_lookup": "lookup_inventory",
+            "retrieve": "retrieve_context"
+        }
+    )
+    
+    # After inventory lookup, go to RAG retrieve
+    workflow.add_edge("lookup_inventory", "retrieve_context")
+    
+    # RAG flow
     workflow.add_conditional_edges(
         "retrieve_context",
         should_generate,
