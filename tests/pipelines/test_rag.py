@@ -46,8 +46,8 @@ class TestRetrieve:
         )
         mock_client.search.return_value = [mock_scored_point_1, mock_scored_point_2]
 
-        # Mock embedding API
-        with patch('rag_pipeline.embed_text_via_api') as mock_embed:
+        # Mock embedding API - patch where it's imported in rag_setup
+        with patch('rag_setup.embed_text_via_api') as mock_embed:
             mock_embed.return_value = [0.1, 0.2, 0.3]  # Mock embedding vector
 
             results = retrieve(
@@ -81,7 +81,7 @@ class TestRetrieve:
             )
         ]
 
-        with patch('rag_pipeline.embed_text_via_api') as mock_embed:
+        with patch('rag_setup.embed_text_via_api') as mock_embed:
             mock_embed.return_value = [0.1, 0.2]
 
             results = retrieve(
@@ -104,7 +104,7 @@ class TestRetrieve:
         mock_client = Mock()
         mock_client.search.return_value = []
 
-        with patch('rag_pipeline.embed_text_via_api') as mock_embed:
+        with patch('rag_setup.embed_text_via_api') as mock_embed:
             mock_embed.return_value = [0.1, 0.2]
 
             results = retrieve(
@@ -225,7 +225,7 @@ class TestQuery:
             )
         ]
 
-        with patch('rag_pipeline.embed_text_via_api') as mock_embed, \
+        with patch('rag_setup.embed_text_via_api') as mock_embed, \
              patch('rag_pipeline.requests.post') as mock_post:
             mock_embed.return_value = [0.1, 0.2]
             mock_response = Mock()
@@ -250,7 +250,7 @@ class TestQuery:
         mock_client = Mock()
         mock_client.search.return_value = []
 
-        with patch('rag_pipeline.embed_text_via_api') as mock_embed, \
+        with patch('rag_setup.embed_text_via_api') as mock_embed, \
              patch('rag_pipeline.requests.post') as mock_post:
             mock_embed.return_value = [0.1]
             mock_response = Mock()
@@ -279,19 +279,23 @@ class TestDocumentChunker:
 
         content = """# Main Title
 ## Section One
-This is content for section one.
-It has multiple lines.
+This is content for section one with enough words to meet the token minimum.
+It has multiple lines to ensure we have more than ten tokens here.
+This should definitely meet the threshold.
 
 ## Section Two
-More content here.
+More content here with enough words and additional details.
+This section also has enough tokens to pass the minimum requirement.
+We need to ensure adequate content in each section for the chunker to work correctly.
 """
 
         chunker = DocumentChunker()
         chunks = list(chunker.chunk_by_heading(content, 'test-doc'))
 
         assert len(chunks) >= 2
-        assert any('Section One' in str(chunk['section']) or 'content for section one' in chunk['text'] for chunk in chunks)
-        assert any('Section Two' in str(chunk['section']) or 'More content' in chunk['text'] for chunk in chunks)
+        assert any('Section One' in str(chunk['section']) for chunk in chunks)
+        assert any('Section Two' in str(chunk['section']) for chunk in chunks)
+
 
     def test_chunker_ignores_empty_sections(self):
         """Test that DocumentChunker ignores sections with too little content."""

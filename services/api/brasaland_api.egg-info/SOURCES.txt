@@ -22,7 +22,9 @@ brasaland_api.egg-info/top_level.txt
 reporting/__init__.py
 reporting/router.py
 routers/__init__.py
+routers/agent.py
 routers/inventory.py
+routers/knowledge.py
 routers/tasks.py
 routers/telemetry.py
 telemetry/__init__.py
