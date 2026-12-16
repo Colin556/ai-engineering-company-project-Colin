@@ -1,0 +1,96 @@
+{
+  "test_queries": [
+    {
+      "id": 1,
+      "question": "Can I authorize a discount for a bulk order?",
+      "source_document": "brasaland-policies",
+      "expected_section": "Discount Authority Levels",
+      "category": "policies",
+      "intent": "authorization"
+    },
+    {
+      "id": 2,
+      "question": "What's our refund policy for damaged goods?",
+      "source_document": "brasaland-policies",
+      "expected_section": "Refund and Return Policies",
+      "category": "policies",
+      "intent": "policy_lookup"
+    },
+    {
+      "id": 3,
+      "question": "How do I order inventory from García Meats?",
+      "source_document": "brasaland-suppliers",
+      "expected_section": "Supplier Overview and Contact Information",
+      "category": "suppliers",
+      "intent": "operational"
+    },
+    {
+      "id": 4,
+      "question": "What are the opening procedures for my location?",
+      "source_document": "brasaland-locations",
+      "expected_section": "Opening and Closing Checklists",
+      "category": "procedures",
+      "intent": "operational"
+    },
+    {
+      "id": 5,
+      "question": "Which menu items contain peanuts?",
+      "source_document": "brasaland-menu",
+      "expected_section": "Complete Menu Descriptions and Allergen Information",
+      "category": "menu",
+      "intent": "allergen_lookup"
+    },
+    {
+      "id": 6,
+      "question": "What's the minimum order for packaging supplies?",
+      "source_document": "brasaland-suppliers",
+      "expected_section": "Product Catalogs by Category",
+      "category": "suppliers",
+      "intent": "pricing_lookup"
+    },
+    {
+      "id": 7,
+      "question": "How do I escalate a supplier dispute?",
+      "source_document": "brasaland-locations",
+      "expected_section": "Emergency Procedures and Escalation Paths",
+      "category": "procedures",
+      "intent": "escalation"
+    },
+    {
+      "id": 8,
+      "question": "What ingredients are in the house sauce?",
+      "source_document": "brasaland-menu",
+      "expected_section": "Ingredient Lists by Dish",
+      "category": "menu",
+      "intent": "ingredient_lookup"
+    },
+    {
+      "id": 9,
+      "question": "What payment terms are available for wholesale accounts?",
+      "source_document": "brasaland-policies",
+      "expected_section": "Payment Terms and Credit Policies",
+      "category": "policies",
+      "intent": "policy_lookup"
+    },
+    {
+      "id": 10,
+      "question": "What is the weekly inventory spot check procedure?",
+      "source_document": "brasaland-locations",
+      "expected_section": "Inventory Management and Recount Procedures",
+      "category": "procedures",
+      "intent": "operational"
+    }
+  ],
+  "metadata": {
+    "total_queries": 10,
+    "coverage": {
+      "brasaland-policies": 3,
+      "brasaland-locations": 3,
+      "brasaland-suppliers": 2,
+      "brasaland-menu": 2
+    },
+    "evaluation_metric": "Recall@3",
+    "target_threshold": 0.80,
+    "description": "Test queries covering all source documents with diverse intents (policy lookup, operational procedures, allergen information, supplier contacts)"
+  }
+}
