@@ -24,6 +24,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from qdrant_client import QdrantClient
 from rag_pipeline import retrieve, generate_answer, get_qdrant_client
+import agent_memory
 from agent_tools import (
     lookup_incident, search_incidents, IncidentInfo,
     lookup_inventory_product, search_inventory_products, InventoryInfo
@@ -80,6 +81,14 @@ class AgentState(TypedDict, total=False):
     # Node routing decision
     nodes_executed: list[str]  # Track which nodes have run, for validation
     tools_used: list[str]  # Track which tools were invoked ("rag", "incident", "inventory")
+
+    # Long-term memory (only active when user_id is provided)
+    user_id: Optional[str]
+    session_id: Optional[str]
+    memory_notes: list[dict]  # Recalled approved memories (unverified user notes)
+    memory_ack: Optional[str]  # Outcome of a pending proposal resolved this turn
+    memory_proposal_raw: Optional[dict]  # Model's self-evaluation output (not yet screened)
+    memory_status: Optional[dict]  # Summary of memory activity this turn, for the API response
 
 
 # ============================================================================
@@ -223,13 +232,24 @@ def generate_answer_node(state: AgentState) -> AgentState:
         # Combine: tool results first (higher priority), then RAG results
         combined_context = tool_context + context_chunks
         
-        answer = generate_answer(
-            question=state["question"],
-            context_chunks=combined_context,
-            generation_api_url=state["generation_api_url"],
-            generation_api_key=state.get("generation_api_key"),
-            model_id=state["model_id"]
-        )
+        if state.get("user_id"):
+            # One call: user-visible answer + memory_proposal self-evaluation
+            answer, raw_proposal = agent_memory.generate_with_memory_eval(
+                question=state["question"],
+                context_chunks=combined_context,
+                memory_notes=state.get("memory_notes", []),
+                generation_api_url=state["generation_api_url"],
+                generation_api_key=state.get("generation_api_key"),
+            )
+            state["memory_proposal_raw"] = raw_proposal
+        else:
+            answer = generate_answer(
+                question=state["question"],
+                context_chunks=combined_context,
+                generation_api_url=state["generation_api_url"],
+                generation_api_key=state.get("generation_api_key"),
+                model_id=state["model_id"]
+            )
         
         trace_entry["output_summary"] = {
             "answer_len": len(answer),
@@ -285,6 +305,102 @@ def handle_no_context_node(state: AgentState) -> AgentState:
     state["trace"] = state.get("trace", []) + [trace_entry]
     
     logger.info(f"{node_name}: No-context response generated")
+    return state
+
+
+# ============================================================================
+# Memory Nodes (proposal resolution, recall, proposal creation)
+# ============================================================================
+
+def _memory_session(state: AgentState) -> str:
+    return state.get("session_id") or state["user_id"]
+
+
+def memory_resolve_node(state: AgentState) -> AgentState:
+    """
+    Entry node. If a proposal is pending for this session, the incoming message is
+    first classified against it (approve / reject / edit / unclear), logged, and the
+    proposal is closed. The rest of the message (if any) continues as a normal question.
+    Then relevant approved memories are recalled for this user.
+    """
+    if not state.get("user_id"):
+        return state
+
+    node_name = "memory_resolve"
+    trace_entry = {"node": node_name, "timestamp": datetime.now(timezone.utc).isoformat(),
+                   "input_summary": {"question_len": len(state.get("question", ""))}}
+    store = agent_memory.get_store()
+    message = state.get("question", "")
+    result = store.decide(_memory_session(state), state["user_id"], message)
+
+    if result is not None:
+        state["memory_ack"] = result.ack
+        state["memory_status"] = {"proposal_id": result.proposal.id, "outcome": result.status}
+        trace_entry["decision"] = result.status.upper()
+        trace_entry["output_summary"] = {"proposal_id": result.proposal.id,
+                                         "label": result.decision.label,
+                                         "confidence": result.decision.confidence}
+        state["question"] = result.remainder
+        if not result.remainder.strip():
+            # The message was only an answer to the proposal: nothing else to ask.
+            state["answer"] = result.ack
+            state["memory_ack"] = None
+    else:
+        trace_entry["decision"] = "NO_PENDING"
+        trace_entry["output_summary"] = {}
+
+    if state.get("question", "").strip():
+        state["memory_notes"] = store.recall(state["user_id"], state["question"])
+        trace_entry["output_summary"]["recalled"] = len(state["memory_notes"])
+
+    state["nodes_executed"] = state.get("nodes_executed", []) + [node_name]
+    state["trace"] = state.get("trace", []) + [trace_entry]
+    return state
+
+
+def should_continue_after_memory(state: AgentState) -> str:
+    """Skip the rest of the graph when the message only answered the proposal."""
+    return "end" if state.get("answer") else "validate"
+
+
+def memory_finalize_node(state: AgentState) -> AgentState:
+    """
+    Last node. Prepends the outcome of the proposal resolved this turn and, if the model's
+    self-evaluation produced a proposal that passes the policy gate, stores it as PENDING
+    and appends the confirmation question. It never writes to memory.
+    """
+    if not state.get("user_id"):
+        return state
+
+    node_name = "memory_finalize"
+    trace_entry = {"node": node_name, "timestamp": datetime.now(timezone.utc).isoformat(),
+                   "input_summary": {"has_raw_proposal": bool(state.get("memory_proposal_raw"))}}
+    store = agent_memory.get_store()
+    answer = state.get("answer", "")
+
+    if state.get("memory_ack"):
+        answer = f"{state['memory_ack']}\n\n{answer}"
+
+    clean, reason = store.screen_proposal(state.get("memory_proposal_raw"), state.get("question", ""),
+                                          state["user_id"])
+    trace_entry["decision"] = "PROPOSE" if clean else "NO_PROPOSAL"
+    trace_entry["output_summary"] = {"reason": reason}
+    if clean:
+        proposal = store.create_proposal(_memory_session(state), state["user_id"], clean,
+                                         state.get("question", ""))
+        if proposal:
+            answer += agent_memory.format_proposal_question(proposal.content)
+            state["memory_status"] = {"proposal_id": proposal.id, "outcome": "pending"}
+            trace_entry["output_summary"]["proposal_id"] = proposal.id
+        else:
+            trace_entry["decision"] = "NO_PROPOSAL"
+            trace_entry["output_summary"]["reason"] = "proposal_already_pending"
+    elif state.get("memory_proposal_raw"):
+        store._audit_blocked(state["user_id"], _memory_session(state), reason)
+
+    state["answer"] = answer
+    state["nodes_executed"] = state.get("nodes_executed", []) + [node_name]
+    state["trace"] = state.get("trace", []) + [trace_entry]
     return state
 
 
@@ -545,7 +661,7 @@ def should_generate(state: AgentState) -> str:
     """
     context_chunks = state.get("context_chunks", [])
     
-    if not context_chunks:
+    if not context_chunks and not state.get("memory_notes"):
         return "no_context"
     
     return "generate"
@@ -589,6 +705,8 @@ def build_rag_agent_graph():
     workflow = StateGraph(AgentState)
     
     # Add nodes
+    workflow.add_node("memory_resolve", memory_resolve_node)
+    workflow.add_node("memory_finalize", memory_finalize_node)
     workflow.add_node("validate_question", validate_question)
     workflow.add_node("lookup_incident", lookup_incident_tool_node)
     workflow.add_node("lookup_inventory", lookup_inventory_tool_node)
@@ -597,7 +715,12 @@ def build_rag_agent_graph():
     workflow.add_node("handle_no_context", handle_no_context_node)
     
     # Set entry point
-    workflow.set_entry_point("validate_question")
+    workflow.set_entry_point("memory_resolve")
+    workflow.add_conditional_edges(
+        "memory_resolve",
+        should_continue_after_memory,
+        {"validate": "validate_question", "end": END}
+    )
     
     # Main routing from validation: decide which path to take
     workflow.add_conditional_edges(
@@ -635,8 +758,9 @@ def build_rag_agent_graph():
     )
     
     # Terminal edges
-    workflow.add_edge("generate_answer", END)
-    workflow.add_edge("handle_no_context", END)
+    workflow.add_edge("generate_answer", "memory_finalize")
+    workflow.add_edge("handle_no_context", "memory_finalize")
+    workflow.add_edge("memory_finalize", END)
     
     # Compile with memory checkpointing
     checkpointer = MemorySaver()
@@ -683,10 +807,15 @@ def run_rag_agent(
     embedding_api_key: str = None,
     generation_api_url: str = None,
     generation_api_key: str = None,
-    model_id: str = "meta-llama/Llama-2-7b-chat-hf"
+    model_id: str = "meta-llama/Llama-2-7b-chat-hf",
+    user_id: Optional[str] = None,
+    session_id: Optional[str] = None,
 ) -> dict:
     """
     Execute the RAG agent graph end-to-end.
+
+    When user_id is given, long-term memory is active (recall, self-evaluation, proposal
+    resolution). Without it the agent is stateless, as before.
     
     This function initializes state, invokes the compiled graph, and returns
     the final state including answer and trace.
@@ -725,6 +854,9 @@ def run_rag_agent(
         "answer": "",
         "trace": [],
         "nodes_executed": [],
+        "user_id": user_id,
+        "session_id": session_id,
+        "memory_notes": [],
     }
     
     # Get compiled graph

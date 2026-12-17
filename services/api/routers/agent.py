@@ -8,6 +8,8 @@ LangGraph agent instead of the monolithic query() function.
 import os
 from pydantic import BaseModel, Field
 from fastapi import APIRouter, HTTPException, Depends
+from fastapi.security import OAuth2PasswordBearer
+from typing import Optional
 import logging
 
 from agent_graph import run_rag_agent
@@ -16,10 +18,27 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/agent", tags=["agent"])
 
+_optional_oauth = OAuth2PasswordBearer(tokenUrl="auth/login", auto_error=False)
+
+
+def optional_user_id(token: Optional[str] = Depends(_optional_oauth)) -> Optional[str]:
+    """
+    Identity that authorizes memory. Taken ONLY from a valid bearer token, never from the
+    request body, so one user cannot read, confirm or poison another user's memory.
+    Anonymous callers get the stateless agent (no recall, no proposals).
+    """
+    if not token:
+        return None
+    from core import decode_access_token
+    claims = decode_access_token(token)
+    return str(claims["sub"]) if claims and claims.get("sub") else None
+
 
 class AgentQueryRequest(BaseModel):
     """Request body for agent query."""
     question: str = Field(..., description="Natural language question about company operations")
+    session_id: Optional[str] = Field(
+        default=None, description="Conversation id. At most one memory proposal is pending per session.")
 
 
 class TraceEntry(BaseModel):
@@ -38,6 +57,8 @@ class AgentQueryResponse(BaseModel):
     nodes_executed: list[str] = Field(..., description="List of nodes that executed in order")
     trace: list[TraceEntry] = Field(..., description="Detailed execution trace")
     context_chunks_count: int = Field(..., description="Number of chunks retrieved from knowledge base")
+    memory: Optional[dict] = Field(
+        default=None, description="Memory activity this turn: {proposal_id, outcome} (pending|approved|edited|rejected|discarded)")
 
 
 @router.post(
@@ -45,7 +66,9 @@ class AgentQueryResponse(BaseModel):
     response_model=AgentQueryResponse,
     summary="Query using LangGraph agent"
 )
-async def agent_query(request: AgentQueryRequest) -> AgentQueryResponse:
+async def agent_query(
+    request: AgentQueryRequest, user_id: Optional[str] = Depends(optional_user_id)
+) -> AgentQueryResponse:
     """
     Query the knowledge base using the LangGraph agent.
     
@@ -83,7 +106,9 @@ async def agent_query(request: AgentQueryRequest) -> AgentQueryResponse:
             embedding_api_key=embedding_api_key,
             generation_api_url=generation_api_url,
             generation_api_key=generation_api_key,
-            model_id=model_id
+            model_id=model_id,
+            user_id=user_id,
+            session_id=f"{user_id}:{request.session_id}" if user_id and request.session_id else user_id,
         )
         
         # Build response
@@ -91,7 +116,8 @@ async def agent_query(request: AgentQueryRequest) -> AgentQueryResponse:
             answer=final_state["answer"],
             nodes_executed=final_state["nodes_executed"],
             trace=final_state["trace"],
-            context_chunks_count=len(final_state.get("context_chunks", []))
+            context_chunks_count=len(final_state.get("context_chunks", [])),
+            memory=final_state.get("memory_status"),
         )
     
     except ValueError as e:

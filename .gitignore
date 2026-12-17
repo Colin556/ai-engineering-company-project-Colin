@@ -22,3 +22,5 @@ pipelines/data/raw/*
 /**/*/node_modules
 .venv/
 /**/*/.venv
+# Agent long-term memory store (contains user-approved notes + audit log)
+services/api/data/agent_memory.db*
